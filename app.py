@@ -77,25 +77,13 @@ def fetch_live_quiz(category_id):
     except Exception as e:
         return None, f"API Error: {e}"
 
-# --- API 2: Live Generative AI REST API (Gemini / Groq) ---
+# --- API 2: Smart Generative AI REST API (Auto-detects Groq & Gemini models) ---
 def call_ai_mentor(provider, api_key, prompt):
+    api_key = (api_key or "").strip()
     if not api_key:
         return "⚠️ Kripya left sidebar mein apni Free Gemini ya Groq API Key dalein."
-    if provider == "Google Gemini":
-        for model_name in ["gemini-2.5-flash", "gemini-2.0-flash"]:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            try:
-                r = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=25)
-                if r.status_code == 404:
-                    continue
-                data = r.json()
-                if r.status_code != 200:
-                    return f"Gemini Error: {data.get('error', {}).get('message', r.text)}"
-                return data["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception as e:
-                return f"Connection Error: {e}"
-        return "Gemini endpoint available nahi mila."
-    else:
+
+    if api_key.startswith("gsk_") or provider == "Groq (Llama 3.3)":
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
         payload = {"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "temperature": 0.7}
@@ -103,10 +91,39 @@ def call_ai_mentor(provider, api_key, prompt):
             r = requests.post(url, headers=headers, json=payload, timeout=25)
             data = r.json()
             if r.status_code != 200:
-                return f"Groq Error: {data.get('error', {}).get('message', r.text)}"
+                return f"Groq Error ({r.status_code}): {data.get('error', {}).get('message', r.text)}"
             return data["choices"][0]["message"]["content"]
         except Exception as e:
             return f"Connection Error: {e}"
+
+    candidate_models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-pro"]
+    try:
+        list_r = requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=10)
+        if list_r.status_code == 200:
+            avail = [
+                m["name"].replace("models/", "")
+                for m in list_r.json().get("models", [])
+                if "generateContent" in m.get("supportedGenerationMethods", []) and "flash" in m["name"].lower()
+            ]
+            if avail:
+                candidate_models = avail + candidate_models
+        elif list_r.status_code in (400, 401, 403):
+            return f"Gemini Key Error: {list_r.json().get('error', {}).get('message', list_r.text)}"
+    except Exception:
+        pass
+
+    last_err = "Unknown error"
+    for model_name in dict.fromkeys(candidate_models):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        try:
+            r = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=25)
+            data = r.json()
+            if r.status_code == 200:
+                return data["candidates"][0]["content"]["parts"][0]["text"]
+            last_err = f"{model_name} -> {data.get('error', {}).get('message', r.text)}"
+        except Exception as e:
+            last_err = str(e)
+    return f"Gemini Error: {last_err}"
 
 # --- Session State ---
 for k, v in {"quiz_questions": [], "quiz_score": None, "ai_plan": "", "chat_history": [], "student_ctx": "No prediction run yet."}.items():
@@ -155,7 +172,7 @@ with st.sidebar:
     st.divider()
     st.subheader("🤖 AI Mentor API")
     ai_provider = st.selectbox("Provider", ["Google Gemini", "Groq (Llama 3.3)"])
-    secret_key = get_secret("GEMINI_API_KEY") if ai_provider == "Google Gemini" else get_secret("GROQ_API_KEY")
+    secret_key = get_secret("GEMINI_API_KEY") or get_secret("GROQ_API_KEY")
     api_key = st.text_input("Paste API Key", value=secret_key, type="password")
     st.divider()
     selected_model_name = st.selectbox("Active ML Model", metrics_df["Model"].tolist(), index=0)
@@ -218,8 +235,10 @@ if portal == "👨‍🎓 Student Portal":
             inp = pd.DataFrame([{"studytime": studytime, "failures": failures, "absences": absences,
                                  "freetime": freetime, "goout": goout, "health": health, "G1": g1, "G2": g2}])
             pred = float(np.clip(active_model.predict(inp)[0], 0, 20))
+
             sim_inp = inp.copy()
             sim_inp["studytime"], sim_inp["absences"], sim_inp["goout"] = 4, min(absences, 2), min(goout, 2)
+            sim_inp["G2"] = min(20, g2 + 2)
             sim_pred = float(np.clip(active_model.predict(sim_inp)[0], 0, 20))
             status = "Excellent" if pred >= 15 else ("Good (Pass)" if pred >= 10 else "At Risk (Fail)")
 
